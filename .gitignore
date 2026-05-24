@@ -1,0 +1,9 @@
+.idea
+*.egg-info
+.venv
+__pycache__/
+build/
+dist/
+experimental/
+_tags/
+bxengine_src/
