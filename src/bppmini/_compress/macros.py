@@ -6,6 +6,7 @@ from bxengine.parsing.nodes import Node, Nodes
 
 from .parse import parse_nodes_or_raise
 from .render import build_builtin_alias_map, render_program
+from .spacing import compress_token_spacing
 from .utils import (
     collect_candidate_occurrences,
     collect_macro_call_names,
@@ -19,6 +20,14 @@ _MAX_CANDIDATES_PER_PASS = 1
 class TemplateFunction:
     name: str
     children: tuple[object, ...]  # TemplateFunction | int
+
+
+@dataclass(frozen=True)
+class DefineWrapperMacro:
+    name: str
+    param_order: tuple[str, str]
+    key_param: str
+    value_param: str
 
 
 def _peek_next_macro_name(used_macro_names: set[str], prefix: str, start_index: int = 0) -> tuple[str, int]:
@@ -137,6 +146,136 @@ def _is_generated_macro_name(name: str, prefix: str) -> bool:
     return suffix.isdigit() and suffix != ""
 
 
+def _collect_define_wrapper_macros(nodes: list[Node], prefix: str) -> list[DefineWrapperMacro]:
+    wrappers: list[DefineWrapperMacro] = []
+    for fn, _inside_generated in _iter_functions_with_context(nodes):
+        if fn.name.upper() != "MACRO" or len(fn.arguments) < 3:
+            continue
+        first = fn.arguments[0]
+        params = fn.arguments[1]
+        body = fn.arguments[2]
+        if not isinstance(first, Nodes.StringNode):
+            continue
+        macro_name = first.value.lstrip("@")
+        if not _is_generated_macro_name(macro_name, prefix):
+            continue
+        if not isinstance(params, Nodes.Function) or params.name.upper() != "ARRAY":
+            continue
+        if len(params.arguments) != 2:
+            continue
+        param_names: list[str] = []
+        param_name_set: set[str] = set()
+        for arg in params.arguments:
+            if not isinstance(arg, Nodes.StringNode):
+                param_names.clear()
+                break
+            param_names.append(arg.value)
+            param_name_set.add(arg.value)
+        if len(param_names) != 2:
+            continue
+        if not isinstance(body, Nodes.Function) or body.name.upper() != "DEFINE" or len(body.arguments) != 2:
+            continue
+        key_arg = body.arguments[0]
+        value_arg = body.arguments[1]
+        if not (
+            isinstance(key_arg, Nodes.Function)
+            and key_arg.name.upper() == "PARAM"
+            and len(key_arg.arguments) == 1
+            and isinstance(key_arg.arguments[0], Nodes.StringNode)
+        ):
+            continue
+        if not (
+            isinstance(value_arg, Nodes.Function)
+            and value_arg.name.upper() == "PARAM"
+            and len(value_arg.arguments) == 1
+            and isinstance(value_arg.arguments[0], Nodes.StringNode)
+        ):
+            continue
+        key_param = key_arg.arguments[0].value
+        value_param = value_arg.arguments[0].value
+        if key_param not in param_name_set or value_param not in param_name_set:
+            continue
+        wrappers.append(
+            DefineWrapperMacro(
+                name=macro_name,
+                param_order=(param_names[0], param_names[1]),
+                key_param=key_param,
+                value_param=value_param,
+            )
+        )
+    return wrappers
+
+
+def _rewrite_defines_with_wrapper_macros(nodes: list[Node], wrappers: list[DefineWrapperMacro]) -> list[Node]:
+    if not wrappers:
+        return nodes
+
+    alias_map = build_builtin_alias_map()
+
+    def render_len(node: Node) -> int:
+        return len(render_program([node], alias_map))
+
+    def try_replace_define(fn: Nodes.Function) -> Nodes.Function:
+        if fn.name.upper() != "DEFINE" or len(fn.arguments) != 2:
+            return fn
+        define_len = render_len(fn)
+        best_call: Nodes.Function | None = None
+        best_gain = 0
+        for wrapper in wrappers:
+            param_values: dict[str, Node] = {
+                wrapper.key_param: fn.arguments[0],
+                wrapper.value_param: fn.arguments[1],
+            }
+            call_args: list[Node] = []
+            valid = True
+            for param_name in wrapper.param_order:
+                value = param_values.get(param_name)
+                if value is None:
+                    valid = False
+                    break
+                call_args.append(value)
+            if not valid:
+                continue
+            call_node = Nodes.Function(f"@{wrapper.name}", call_args, fn.range)
+            gain = define_len - render_len(call_node)
+            if gain > best_gain:
+                best_gain = gain
+                best_call = call_node
+        return best_call if best_call is not None else fn
+
+    def walk(node: Node, *, in_macro_body: bool = False, macro_part: str | None = None) -> Node:
+        if not isinstance(node, Nodes.Function):
+            return node
+        if node.name.upper() == "MACRO":
+            new_args: list[Node] = []
+            for index, arg in enumerate(node.arguments):
+                part = "macro_body" if index >= 2 else ("macro_name" if index == 0 else "macro_params")
+                new_args.append(
+                    walk(
+                        arg,
+                        in_macro_body=in_macro_body or part == "macro_body",
+                        macro_part=part,
+                    )
+                )
+            return Nodes.Function(node.name, new_args, node.range)
+        if in_macro_body or macro_part in {"macro_name", "macro_params"}:
+            return Nodes.Function(
+                node.name,
+                [walk(arg, in_macro_body=in_macro_body, macro_part=macro_part) for arg in node.arguments],
+                node.range,
+            )
+        candidate = try_replace_define(node)
+        if candidate is not node:
+            return candidate
+        return Nodes.Function(
+            node.name,
+            [walk(arg, in_macro_body=False, macro_part=None) for arg in node.arguments],
+            node.range,
+        )
+
+    return [walk(node) for node in nodes]
+
+
 def _rewrite_node_with_macro_rename(node: Node, rename_map: dict[str, str]) -> Node:
     if not isinstance(node, Nodes.Function):
         return node
@@ -246,6 +385,9 @@ def optimize_generated_macros(code: str, prefix: str) -> str:
                 if key in generated_defs and key not in reachable:
                     continue
         rewritten_nodes.append(_rewrite_node_with_macro_rename(node, rename_upper_to_plain))
+
+    define_wrappers = _collect_define_wrapper_macros(rewritten_nodes, prefix)
+    rewritten_nodes = _rewrite_defines_with_wrapper_macros(rewritten_nodes, define_wrappers)
 
     return render_program(rewritten_nodes, build_builtin_alias_map())
 
@@ -521,4 +663,6 @@ def extract_macros_if_smaller(code: str, macro_prefix: str) -> str:
             break
         current = next_code
     optimized = optimize_generated_macros(current, macro_prefix)
-    return optimized if len(optimized) <= len(current) else current
+    current_compact = compress_token_spacing(current, strip_whitespace_only_outer=False)
+    optimized_compact = compress_token_spacing(optimized, strip_whitespace_only_outer=False)
+    return optimized_compact if len(optimized_compact) <= len(current_compact) else current

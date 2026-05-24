@@ -126,6 +126,32 @@ class CompressionCompatibilityTests(unittest.TestCase):
         self.assertEqual(_evaluate(code), _evaluate(compressed))
         self.assertGreaterEqual(compressed.count("[@m1]"), 3)
 
+    def test_generated_define_wrapper_reused_outside_macro_bodies(self) -> None:
+        code = (
+            "[MACRO m9 [ARRAY a b] [DEFINE [PARAM a] [PARAM b]]]"
+            "[@m9 seed 0]"
+            "[DEFINE alpha 1]"
+            "[DEFINE beta [MATH 2 + 3]]"
+        )
+        compressed = optimize_generated_macros(code, "m")
+        self.assertEqual(_evaluate(code), _evaluate(compressed))
+        self.assertIn("[@m9 seed 0]", compressed)
+        self.assertIn("[@m9 alpha 1]", compressed)
+        self.assertIn("[@m9 beta [MATH 2 + 3]]", compressed)
+        self.assertNotIn("[DEFINE alpha 1]", compressed)
+        self.assertNotIn("[DEFINE beta [MATH 2 + 3]]", compressed)
+
+    def test_generated_define_wrapper_not_applied_inside_macro_body(self) -> None:
+        code = (
+            "[MACRO m9 [ARRAY a b] [DEFINE [PARAM a] [PARAM b]]]"
+            "[MACRO keep [ARRAY p] [DEFINE x [PARAM p]]]"
+            "[@keep 3]"
+        )
+        compressed = optimize_generated_macros(code, "m")
+        self.assertEqual(_evaluate(code), _evaluate(compressed))
+        self.assertIn("[MACRO keep [ARRAY p] [DEFINE x [PARAM p]]]", compressed)
+        self.assertNotIn("[@m9 x [PARAM p]]", compressed)
+
     def test_no_numeric_fold_type_regression(self) -> None:
         # [COMPARE ...] produces a runtime numeric value; replacing it with a
         # numeric literal can change behavior in INDEXOF due to strict typing.
